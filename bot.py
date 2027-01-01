@@ -1,0 +1,740 @@
+# language: Python 3.11+, file: tg_bot_reporter.py, target: Render Free Web Service / Linux
+# deps: telethon>=1.43,<2 python-socks[asyncio]>=2.4 aiogram>=3.7,<4 aiohttp>=3.9
+# pip install "telethon>=1.43,<2" "python-socks[asyncio]" "aiogram>=3.7,<4" aiohttp
+
+"""
+TG Bot Reporter — бот-фронт на Render Free Web Service.
+
+Прокси-гейт:
+  MIN_ALIVE_PROXIES — сколько живых прокси нужно, чтобы пустить жалобы (default 7)
+
+Сессии:
+  SESSION_STRING_1 .. SESSION_STRING_20
+
+Команды:
+  /start /status /proxies /proxytest /report @t [reason] [link] /cancel
+
+Флоу /report:
+  /report @target                → инлайн-клавиатура причин
+  /report @target porn           → сразу запуск с причиной porn, без ссылки
+  /report @target porn <link>    → сразу запуск с причиной и ссылкой
+  /report @target <link>         → клавиатура, ссылка уже запомнена
+  после выбора причины без ссылки → приглашение прислать ссылку или нажать «Без ссылки»
+"""
+
+import asyncio
+import csv
+import os
+import random
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
+
+import aiohttp
+import telethon
+from aiohttp import web
+from telethon import TelegramClient
+from telethon.errors import (
+    UserDeactivatedBanError, UserDeactivatedError,
+    AuthKeyUnregisteredError, SessionRevokedError,
+    FloodWaitError, PeerFloodError, RPCError,
+    UsernameInvalidError, UsernameNotOccupiedError,
+)
+from telethon.sessions import StringSession
+from telethon.tl.functions.contacts import ResolveUsernameRequest
+from telethon.tl.functions.messages import ReportRequest
+from telethon.tl.functions.account import ReportPeerRequest
+from telethon.tl.types import (
+    InputReportReasonSpam, InputReportReasonViolence, InputReportReasonPornography,
+    InputReportReasonChildAbuse, InputReportReasonCopyright, InputReportReasonIllegalDrugs,
+    InputReportReasonPersonalDetails, InputReportReasonOther,
+)
+
+from aiogram import F, Bot, Dispatcher
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+)
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
+
+# ─────────────────────────── КОНФИГ ───────────────────────────
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+API_ID = int(os.environ.get("API_ID", "0"))
+API_HASH = os.environ.get("API_HASH", "")
+OUT_DIR = os.environ.get("OUT_DIR", "output")
+CONCURRENCY_REPORT = int(os.environ.get("CONCURRENCY_REPORT", "5"))
+TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
+ALLOW_LIMITED = os.environ.get("ALLOW_LIMITED", "0") == "1"
+JITTER = float(os.environ.get("JITTER", "2"))
+MAX_SESSION_SLOTS = int(os.environ.get("MAX_SESSION_SLOTS", "20"))
+
+PORT = int(os.environ.get("PORT", "8080"))
+SELF_PING_URL = os.environ.get("SELF_PING_URL", "")
+SELF_PING_INTERVAL = int(os.environ.get("SELF_PING_INTERVAL", "600"))
+
+MIN_ALIVE_PROXIES = int(os.environ.get("MIN_ALIVE_PROXIES", "7"))
+MAX_PROXY_ROUNDS = int(os.environ.get("MAX_PROXY_ROUNDS", "3"))
+PROXY_CHECK_TIMEOUT = float(os.environ.get("PROXY_CHECK_TIMEOUT", "8"))
+AUTO_PROXY = os.environ.get("AUTO_PROXY", "1") == "1"
+
+DEFAULT_PROXY_SOURCES = (
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt;"
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt;"
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt;"
+    "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt"
+)
+_sources_raw = os.environ.get("PROXY_SOURCES", "").strip() or DEFAULT_PROXY_SOURCES
+PROXY_SOURCES = [u.strip() for u in _sources_raw.split(";") if u.strip()]
+
+PROXIES_ENV = os.environ.get("PROXIES", "")
+PROXY_FILE = os.environ.get("PROXY_FILE", "proxies.txt")
+
+REASON_MAP = {
+    "spam": InputReportReasonSpam(), "violence": InputReportReasonViolence(),
+    "porn": InputReportReasonPornography(), "child": InputReportReasonChildAbuse(),
+    "copyright": InputReportReasonCopyright(), "drugs": InputReportReasonIllegalDrugs(),
+    "personal": InputReportReasonPersonalDetails(), "other": InputReportReasonOther(),
+}
+
+REASON_LABELS = [
+    ("spam", "Спам"),
+    ("violence", "Насилие"),
+    ("porn", "Порно"),
+    ("child", "Детское"),
+    ("copyright", "Копирайт"),
+    ("drugs", "Наркотики"),
+    ("personal", "Личные данные"),
+    ("other", "Другое"),
+]
+
+TELETHON_VERSION = tuple(int(x) for x in telethon.__version__.split(".")[:2])
+DICT_PROXY = TELETHON_VERSION >= (1, 24)
+
+RUN_LOCK = asyncio.Lock()
+CURRENT_TASK: Optional[asyncio.Task] = None
+
+# ─────────────────────────── СЕССИИ ───────────────────────────
+
+def load_session_strings() -> list[tuple[str, str]]:
+    out = []
+    for i in range(1, MAX_SESSION_SLOTS + 1):
+        key = f"SESSION_STRING_{i}"
+        val = os.environ.get(key, "").strip()
+        if val:
+            out.append((key, val))
+    return out
+
+# ─────────────────────────── ПРОКСИ ───────────────────────────
+
+def parse_proxy_line(line: str) -> Optional[dict]:
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    scheme, _, rest = line.partition("://")
+    if not rest:
+        scheme, rest = "socks5", line
+    auth, _, hostport = rest.rpartition("@") if "@" in rest else ("", "", rest)
+    host, _, port = hostport.partition(":")
+    user, _, pwd = auth.partition(":") if auth else ("", "", "")
+    if not host or not port:
+        return None
+    try:
+        port_i = int(port)
+    except ValueError:
+        return None
+    return {"proxy_type": scheme or "socks5", "addr": host, "port": port_i,
+            "username": user or None, "password": pwd or None, "rdns": True}
+
+def proxy_to_telethon(p: dict):
+    ptype = "socks5" if p["proxy_type"].startswith("socks") else "http"
+    if DICT_PROXY:
+        return {"proxy_type": ptype, "addr": p["addr"], "port": p["port"],
+                "username": p["username"], "password": p["password"], "rdns": True}
+    import socks
+    kind = socks.SOCKS5 if ptype == "socks5" else socks.HTTP
+    return (kind, p["addr"], p["port"], True, p["username"], p["password"])
+
+def proxy_str(p: dict) -> str:
+    return f'{p["proxy_type"]}://{p["addr"]}:{p["port"]}'
+
+async def _tcp_alive(host: str, port: int, timeout: float) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        writer.close()
+        try: await writer.wait_closed()
+        except Exception: pass
+        return True
+    except Exception:
+        return False
+
+async def check_proxy_alive(p: dict, timeout: float = 8.0) -> bool:
+    return await _tcp_alive(p["addr"], p["port"], timeout)
+
+async def _fetch_source(session: aiohttp.ClientSession, url: str, timeout: float = 15.0) -> list[str]:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            text = await r.text() if r.status == 200 else ""
+            n = sum(1 for l in text.splitlines() if l.strip())
+            print(f"    [+] {url[:70]} → HTTP {r.status}, строк: {n}")
+            return [l.strip() for l in text.splitlines() if l.strip()] if r.status == 200 else []
+    except Exception as e:
+        print(f"    [!] {url[:70]} упал: {type(e).__name__}: {e}")
+        return []
+
+async def download_proxies() -> list[dict]:
+    if not PROXY_SOURCES:
+        return []
+    async with aiohttp.ClientSession() as session:
+        chunks = await asyncio.gather(*[_fetch_source(session, u) for u in PROXY_SOURCES])
+    lines = [l for chunk in chunks for l in chunk]
+    seen, out = set(), []
+    for l in lines:
+        p = parse_proxy_line(l)
+        if not p: continue
+        key = (p["addr"], p["port"])
+        if key in seen: continue
+        seen.add(key); out.append(p)
+    print(f"[+] Скачано уникальных прокси: {len(out)}")
+    return out
+
+async def filter_alive_proxies(proxies: list[dict], timeout: float = 8.0, concurrency: int = 100):
+    sem = asyncio.Semaphore(concurrency)
+    async def one(p):
+        async with sem:
+            return p, await check_proxy_alive(p, timeout)
+    results = await asyncio.gather(*(one(p) for p in proxies))
+    return [p for p, ok in results if ok], [p for p, ok in results if not ok]
+
+def _manual_proxies() -> list[dict]:
+    raw = [p.strip() for p in PROXIES_ENV.replace("\n", ";").split(";") if p.strip()]
+    if not raw and PROXY_FILE and os.path.exists(PROXY_FILE):
+        raw = [l.strip() for l in open(PROXY_FILE, encoding="utf-8")
+               if l.strip() and not l.startswith("#")]
+    return [p for p in (parse_proxy_line(l) for l in raw) if p]
+
+async def collect_enough_proxies(need: int) -> tuple[list[dict], int]:
+    alive, seen = [], set()
+    manual = _manual_proxies()
+    if manual:
+        print(f"[+] Проверяю ручные прокси: {len(manual)}")
+        a, _ = await filter_alive_proxies(manual, PROXY_CHECK_TIMEOUT)
+        for p in a:
+            key = (p["addr"], p["port"])
+            if key not in seen:
+                seen.add(key); alive.append(p)
+        print(f"[+] Ручных живых: {len(alive)}")
+
+    rounds = 0
+    while len(alive) < need and AUTO_PROXY and rounds < MAX_PROXY_ROUNDS:
+        rounds += 1
+        print(f"[+] Раунд {rounds}/{MAX_PROXY_ROUNDS}: ищу прокси (нужно {need}, есть {len(alive)})")
+        downloaded = await download_proxies()
+        if not downloaded:
+            print("    [!] Источники пусты"); await asyncio.sleep(2); continue
+        a, _ = await filter_alive_proxies(downloaded, PROXY_CHECK_TIMEOUT)
+        print(f"    [+] Живых в раунде: {len(a)}")
+        for p in a:
+            key = (p["addr"], p["port"])
+            if key not in seen:
+                seen.add(key); alive.append(p)
+        if len(alive) < need:
+            print(f"    [+] Накоплено {len(alive)}/{need}, жду 3с")
+            await asyncio.sleep(3)
+
+    return alive[:need], rounds
+
+# ─────────────────────────── ПУЛ ───────────────────────────
+
+@dataclass
+class PoolAccount:
+    session_id: str
+    session_string: str
+    status: str = "unknown"
+    proxy: Optional[str] = None
+
+POOL: list[PoolAccount] = []
+ALIVE_PROXIES: list[dict] = []
+
+def refresh_pool(alive_proxies: Optional[list[dict]] = None) -> list[PoolAccount]:
+    global POOL, ALIVE_PROXIES
+    sessions = load_session_strings()
+    if alive_proxies is not None:
+        ALIVE_PROXIES = alive_proxies
+    proxies = ALIVE_PROXIES if ALIVE_PROXIES else _manual_proxies()
+
+    status_by_slot = {}
+    summary_path = os.path.join(OUT_DIR, "summary.csv")
+    if os.path.exists(summary_path):
+        try:
+            for row in csv.DictReader(open(summary_path, encoding="utf-8")):
+                sid = row.get("session_id") or ""
+                if sid:
+                    status_by_slot[sid] = row.get("status", "unknown")
+        except Exception:
+            pass
+
+    pool = []
+    for i, (slot, s) in enumerate(sessions):
+        proxy = proxy_str(proxies[i % len(proxies)]) if proxies else None
+        pool.append(PoolAccount(slot, s, status_by_slot.get(slot, "unknown"), proxy))
+    POOL = pool
+    return pool
+
+# ─────────────────────────── ЖАЛОБА ───────────────────────────
+
+@dataclass
+class ReportResult:
+    session_id: str
+    account_status: str
+    outcome: str
+    detail: str = ""
+    wait_seconds: Optional[int] = None
+
+async def report_one(acc: PoolAccount, target: str, reason_key: str,
+                     message_link: Optional[str], sem: asyncio.Semaphore) -> ReportResult:
+    async with sem:
+        proxy = parse_proxy_line(acc.proxy) if acc.proxy else None
+        client = None
+        try:
+            client = TelegramClient(
+                StringSession(acc.session_string), API_ID, API_HASH,
+                proxy=proxy_to_telethon(proxy) if proxy else None,
+                timeout=TIMEOUT, connection_retries=1, retry_delay=0, flood_sleep_threshold=0,
+            )
+            await asyncio.wait_for(client.connect(), timeout=TIMEOUT)
+            if not await client.is_user_authorized():
+                return ReportResult(acc.session_id, acc.status, "failed", "not authorized")
+            try:
+                entity = await asyncio.wait_for(
+                    client(ResolveUsernameRequest(target.lstrip("@"))), timeout=TIMEOUT
+                )
+            except (UsernameInvalidError, UsernameNotOccupiedError) as e:
+                return ReportResult(acc.session_id, acc.status, "failed", f"target: {type(e).__name__}")
+            peer = entity.peer
+            reason = REASON_MAP.get(reason_key, InputReportReasonSpam())
+            if message_link:
+                try:
+                    msg = await asyncio.wait_for(
+                        client.get_messages(peer, link=message_link), timeout=TIMEOUT
+                    )
+                    if msg:
+                        await asyncio.wait_for(
+                            client(ReportRequest(peer=peer, id=[msg.id], reason=reason, message="")),
+                            timeout=TIMEOUT,
+                        )
+                        return ReportResult(acc.session_id, acc.status, "sent", f"message id={msg.id}")
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    pass
+            await asyncio.wait_for(
+                client(ReportPeerRequest(peer=peer, reason=reason, message="")), timeout=TIMEOUT
+            )
+            return ReportResult(acc.session_id, acc.status, "sent", "peer report")
+        except FloodWaitError as e:
+            return ReportResult(acc.session_id, acc.status, "flood_wait", f"FloodWait {e.seconds}s", e.seconds)
+        except PeerFloodError as e:
+            return ReportResult(acc.session_id, acc.status, "failed", f"PeerFlood: {e}")
+        except (UserDeactivatedBanError, AuthKeyUnregisteredError, SessionRevokedError) as e:
+            return ReportResult(acc.session_id, acc.status, "failed", f"dead: {type(e).__name__}")
+        except asyncio.TimeoutError:
+            return ReportResult(acc.session_id, acc.status, "failed", "timeout")
+        except (ConnectionError, OSError) as e:
+            return ReportResult(acc.session_id, acc.status, "failed", f"conn: {type(e).__name__}: {e}"[:200])
+        except RPCError as e:
+            return ReportResult(acc.session_id, acc.status, "failed", f"RPC: {type(e).__name__}: {e}"[:200])
+        except Exception as e:
+            return ReportResult(acc.session_id, acc.status, "failed", f"{type(e).__name__}: {e}"[:200])
+        finally:
+            if client:
+                try: await client.disconnect()
+                except Exception: pass
+
+def pick_accounts(allow_limited: bool) -> list[PoolAccount]:
+    allowed = {"valid_clean", "unknown"}
+    if allow_limited:
+        allowed.add("valid_limited")
+    return [a for a in POOL if a.status in allowed]
+
+# ─────────────────────────── ПРОГОН ───────────────────────────
+
+async def run_report(msg: Message, target: str, reason: str, message_link: Optional[str]):
+    if not POOL:
+        await msg.answer("Пул пуст. Добавь SESSION_STRING_1..N в env и перезапусти.")
+        return
+
+    await msg.answer(f"Проверяю прокси (нужно живых: {MIN_ALIVE_PROXIES})…")
+    alive, rounds = await collect_enough_proxies(MIN_ALIVE_PROXIES)
+    print(f"[+] Живых прокси: {len(alive)} (раундов: {rounds})")
+
+    if len(alive) < MIN_ALIVE_PROXIES:
+        await msg.answer(
+            f"Жалобы НЕ запущены: живых прокси {len(alive)} < {MIN_ALIVE_PROXIES}.\n"
+            f"Источники исчерпаны после {rounds} раунд(ов).\n"
+            f"Попробуй позже или добавь PROXIES вручную."
+        )
+        return
+
+    refresh_pool(alive_proxies=alive)
+    accounts = pick_accounts(ALLOW_LIMITED)
+    if not accounts:
+        await msg.answer("Нет подходящих аккаунтов (valid_clean/unknown). Проверь /status.")
+        return
+
+    link_txt = f", link={message_link}" if message_link else ""
+    await msg.answer(
+        f"Запуск: {len(accounts)} аккаунтов → @{target.lstrip('@')} "
+        f"(reason={reason}{link_txt}, прокси={len(alive)})"
+    )
+    sem = asyncio.Semaphore(CONCURRENCY_REPORT)
+    tasks = [report_one(a, target, reason, message_link, sem) for a in accounts]
+
+    results: list[ReportResult] = []
+    done = 0
+    for coro in asyncio.as_completed(tasks):
+        r = await coro
+        results.append(r); done += 1
+        if done % 3 == 0 or done == len(tasks):
+            extra = f" ({r.wait_seconds}s)" if r.wait_seconds else ""
+            await msg.answer(f"[{done}/{len(tasks)}] {r.session_id} → {r.outcome}{extra}")
+        if JITTER > 0:
+            await asyncio.sleep(random.uniform(0, JITTER))
+
+    sent = sum(1 for r in results if r.outcome == "sent")
+    flood = sum(1 for r in results if r.outcome == "flood_wait")
+    failed = sum(1 for r in results if r.outcome == "failed")
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with open(os.path.join(OUT_DIR, "reports_flood.txt"), "w", encoding="utf-8") as f:
+        for r in results:
+            if r.outcome == "flood_wait":
+                f.write(f"{r.session_id}\t{r.wait_seconds}\t{now_iso}\n")
+
+    await msg.answer(
+        f"Готово.\nsent: {sent}\nflood: {flood}\nfailed: {failed}\n"
+        f"Цель: @{target.lstrip('@')}"
+    )
+
+# ─────────────────────────── БОТ + FSM ───────────────────────────
+
+class ReportFlow(StatesGroup):
+    choosing_reason = State()
+    waiting_link = State()
+
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher(storage=MemoryStorage())
+
+def is_admin(m: Message) -> bool:
+    return m.from_user is not None and m.from_user.id in ADMIN_IDS
+
+def is_admin_cb(c: CallbackQuery) -> bool:
+    return c.from_user is not None and c.from_user.id in ADMIN_IDS
+
+def _reason_kb() -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(REASON_LABELS), 2):
+        row = [
+            InlineKeyboardButton(text=label, callback_data=f"reason:{key}")
+            for key, label in REASON_LABELS[i:i + 2]
+        ]
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="✖ Отмена", callback_data="cancel_flow")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def _nolink_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Без ссылки", callback_data="nolink")],
+        [InlineKeyboardButton(text="✖ Отмена", callback_data="cancel_flow")],
+    ])
+
+async def _edit(call: CallbackQuery, text: str, kb: Optional[InlineKeyboardMarkup] = None):
+    if call.message:
+        try:
+            await call.message.edit_text(text, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await call.bot.send_message(call.from_user.id, text, reply_markup=kb)
+
+async def _launch(msg: Message, target: str, reason: str, link: Optional[str]):
+    global CURRENT_TASK
+    if RUN_LOCK.locked():
+        await msg.answer("Уже идёт прогон. /cancel чтобы прервать.")
+        return
+    async with RUN_LOCK:
+        CURRENT_TASK = asyncio.create_task(run_report(msg, target, reason, link))
+        try:
+            await CURRENT_TASK
+        except asyncio.CancelledError:
+            await msg.answer("Прервано.")
+        finally:
+            CURRENT_TASK = None
+
+# ─────────────────────────── КОМАНДЫ ───────────────────────────
+
+@dp.message(Command("start"))
+async def cmd_start(msg: Message, state: FSMContext):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    await state.clear()
+    pool = refresh_pool()
+    slots = ", ".join(a.session_id for a in pool) or "пусто"
+    await msg.answer(
+        f"TG Bot Reporter\n"
+        f"В пуле: {len(pool)} сессий\nСлоты: {slots}\n"
+        f"Живых прокси: {len(ALIVE_PROXIES)} (нужно ≥{MIN_ALIVE_PROXIES})\n"
+        f"ALLOW_LIMITED={ALLOW_LIMITED}\n\n"
+        f"<b>Команды:</b>\n"
+        f"/report @target — выбрать причину кнопками\n"
+        f"/report @target porn — сразу с причиной, без ссылки\n"
+        f"/report @target porn &lt;link&gt; — сразу с причиной и ссылкой\n"
+        f"/report @target &lt;link&gt; — кнопки, ссылка запомнена\n"
+        f"/status /proxies /proxytest /cancel"
+    )
+
+@dp.message(Command("status"))
+async def cmd_status(msg: Message):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    pool = refresh_pool()
+    if not pool:
+        await msg.answer("Пул пуст."); return
+    by = {}
+    for a in pool:
+        by[a.status] = by.get(a.status, 0) + 1
+    lines = [f"{k}: {v}" for k, v in sorted(by.items())]
+    await msg.answer("Пул:\n" + "\n".join(lines) + f"\n\nПрокси живых: {len(ALIVE_PROXIES)}")
+
+@dp.message(Command("proxies"))
+async def cmd_proxies(msg: Message):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    await msg.answer(f"Живых прокси: {len(ALIVE_PROXIES)} (нужно ≥{MIN_ALIVE_PROXIES}).\n"
+                     f"Первый: {proxy_str(ALIVE_PROXIES[0]) if ALIVE_PROXIES else '—'}")
+
+@dp.message(Command("proxytest"))
+async def cmd_proxytest(msg: Message):
+    global ALIVE_PROXIES
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    await msg.answer(f"Собираю прокси, нужно ≥{MIN_ALIVE_PROXIES}…")
+    alive, rounds = await collect_enough_proxies(MIN_ALIVE_PROXIES)
+    ALIVE_PROXIES = alive
+    refresh_pool(alive_proxies=alive)
+    await msg.answer(
+        f"Раундов: {rounds}\n"
+        f"Живых: {len(alive)}\n"
+        f"Первый: {proxy_str(alive[0]) if alive else '—'}\n"
+        f"Детали — в логах Render"
+    )
+
+def _is_link(a: str) -> bool:
+    a = a.strip()
+    return a.startswith(("http://", "https://", "t.me/")) or "/" in a
+
+@dp.message(Command("report"))
+async def cmd_report(msg: Message, state: FSMContext):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    parts = (msg.text or "").split()
+    if len(parts) < 2:
+        await msg.answer(
+            "Формат: /report @target [reason] [link]\n"
+            "Без reason/link — покажу кнопки выбора причины.\n"
+            "Reason: spam, violence, porn, child, copyright, drugs, personal, other"
+        ); return
+
+    raw_target = parts[1].strip()
+    if raw_target.startswith("@"):
+        target = raw_target[1:]
+    elif "/" not in raw_target and not raw_target.startswith("http"):
+        target = raw_target
+    else:
+        await msg.answer("Нужен таргет: @username"); return
+
+    reason: Optional[str] = None
+    link: Optional[str] = None
+    for a in parts[2:]:
+        low = a.lower()
+        if low in REASON_MAP:
+            reason = low
+        elif _is_link(a):
+            link = a
+
+    if reason is not None:
+        await _launch(msg, target, reason, link)
+        return
+
+    await state.set_state(ReportFlow.choosing_reason)
+    await state.update_data(target=target, given_link=link)
+    head = f"Цель: <b>@{target}</b>"
+    if link:
+        head += f"\nСсылка: {link}"
+    head += "\n\nВыбери причину:"
+    await msg.answer(head, reply_markup=_reason_kb())
+
+# ─────────────────────────── CALLBACK: ПРИЧИНА ───────────────────────────
+
+@dp.callback_query(F.data.startswith("reason:"))
+async def cb_reason(call: CallbackQuery, state: FSMContext):
+    if not is_admin_cb(call):
+        await call.answer("Нет доступа."); return
+    reason = call.data.split(":", 1)[1]
+    if reason not in REASON_MAP:
+        await call.answer("Неизвестная причина"); return
+    data = await state.get_data()
+    target = data.get("target")
+    given_link = data.get("given_link")
+    if not target:
+        await call.answer("Сессия истекла")
+        await _edit(call, "Сессия истекла. Начни заново: /report @target")
+        return
+    await call.answer()
+    if given_link:
+        await state.clear()
+        await _edit(call, f"Цель: @{target}\nПричина: {reason}\nСсылка: {given_link}\n\nЗапуск…")
+        await _launch(call.message, target, reason, given_link)
+        return
+    await state.set_state(ReportFlow.waiting_link)
+    await state.update_data(reason=reason)
+    await _edit(
+        call,
+        f"Цель: <b>@{target}</b>\nПричина: {reason}\n\n"
+        f"Пришли ссылку на сообщение (t.me/username/123) или нажми «Без ссылки».",
+        _nolink_kb(),
+    )
+
+@dp.callback_query(F.data == "nolink")
+async def cb_nolink(call: CallbackQuery, state: FSMContext):
+    if not is_admin_cb(call):
+        await call.answer("Нет доступа."); return
+    data = await state.get_data()
+    target = data.get("target")
+    reason = data.get("reason")
+    await state.clear()
+    if not target or not reason:
+        await call.answer("Сессия истекла")
+        await _edit(call, "Сессия истекла. Начни заново: /report @target")
+        return
+    await call.answer()
+    await _edit(call, f"Цель: @{target}\nПричина: {reason}\nСсылка: —\n\nЗапуск…")
+    await _launch(call.message, target, reason, None)
+
+@dp.callback_query(F.data == "cancel_flow")
+async def cb_cancel_flow(call: CallbackQuery, state: FSMContext):
+    if not is_admin_cb(call):
+        await call.answer("Нет доступа."); return
+    await state.clear()
+    await call.answer()
+    await _edit(call, "Отменено.")
+
+# ─────────────────────────── FSM: ОЖИДАНИЕ ССЫЛКИ ───────────────────────────
+
+@dp.message(ReportFlow.waiting_link)
+async def handle_link(msg: Message, state: FSMContext):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    text = (msg.text or "").strip()
+    if text.startswith("/"):
+        await msg.answer("Это команда. Пришли ссылку, или /cancel.")
+        return
+    data = await state.get_data()
+    target = data.get("target")
+    reason = data.get("reason")
+    if not target or not reason:
+        await state.clear()
+        await msg.answer("Сессия истекла, начни заново: /report @target"); return
+    if not _is_link(text):
+        await msg.answer("Не похоже на ссылку. Пример: https://t.me/user/42 — или нажми «Без ссылки».")
+        return
+    await state.clear()
+    await _launch(msg, target, reason, text)
+
+@dp.message(ReportFlow.choosing_reason)
+async def choosing_reason_text(msg: Message):
+    if not is_admin(msg):
+        return
+    await msg.answer("Нажми кнопку с причиной выше, или /cancel.")
+
+# ─────────────────────────── ОТМЕНА ───────────────────────────
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(msg: Message, state: FSMContext):
+    if not is_admin(msg):
+        await msg.answer("Нет доступа."); return
+    await state.clear()
+    global CURRENT_TASK
+    if CURRENT_TASK and not CURRENT_TASK.done():
+        CURRENT_TASK.cancel()
+        await msg.answer("Отмена запрошена.")
+    else:
+        await msg.answer("Нечего отменять.")
+
+# ─────────────────────────── HEALTH-CHECK HTTP ───────────────────────────
+
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({
+        "ok": True,
+        "pool": len(POOL),
+        "alive_proxies": len(ALIVE_PROXIES),
+        "min_alive_proxies": MIN_ALIVE_PROXIES,
+    })
+
+async def start_health_server():
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"[+] Health-check на 0.0.0.0:{PORT}")
+
+async def self_ping_loop():
+    if not SELF_PING_URL:
+        return
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                async with session.get(SELF_PING_URL, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    print(f"[ping] {SELF_PING_URL} → {r.status}")
+            except Exception as e:
+                print(f"[ping] ошибка: {type(e).__name__}")
+            await asyncio.sleep(SELF_PING_INTERVAL)
+
+# ─────────────────────────── ENTRY ───────────────────────────
+
+async def main():
+    if not BOT_TOKEN:
+        print("[!] BOT_TOKEN не задан"); sys.exit(1)
+    if not ADMIN_IDS:
+        print("[!] ADMIN_IDS пуст — команды никому не доступны")
+
+    refresh_pool()
+    print(f"[+] Пул: {len(POOL)} сессий ({', '.join(a.session_id for a in POOL) or 'пусто'})")
+    print(f"[+] Гейт прокси: MIN_ALIVE_PROXIES={MIN_ALIVE_PROXIES} AUTO_PROXY={AUTO_PROXY}")
+    if not API_ID or not API_HASH:
+        print("[!] API_ID / API_HASH не заданы — жалобы работать не будут, но бот стартует")
+
+    await start_health_server()
+
+    tasks = [dp.start_polling(bot)]
+    if SELF_PING_URL:
+        tasks.append(self_ping_loop())
+    else:
+        print("[!] SELF_PING_URL не задан — Render free уснёт через 15 мин без трафика")
+        print("    Задай SELF_PING_URL=https://<твой-сервис>.onrender.com/health")
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    await asyncio.gather(*tasks)
+
+if __name__ == "__main__":
+    asyncio.run(main())
