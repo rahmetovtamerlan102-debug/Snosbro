@@ -1,0 +1,4 @@
+telethon>=1.24
+python-socks[asyncio]>=2.4
+aiogram>=3.4
+aiohttp>=3.9
